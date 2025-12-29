@@ -214,7 +214,7 @@ extern "C" {
             }
             b2[key].val[p] = x;
             b2[key].t[p] = ++t;
-            b2[key].cnt[p] = count;
+            b2[key].cnt[p] = 1;
             b2[key].dic[p] = 0;
             if (b2[key].cnt[p]>= Threshold && b2[key].cnt[p] - count < Threshold) {
                 real_n ++;
@@ -306,6 +306,7 @@ extern "C" {
             return ins;
         }
         int* batch_insert_val(uint32_t *data, float *v, int len) {
+           
             if (len > MAX_BUFFER) {
                 printf("ERROR: batch_insert_val len (%d) > MAX_BUFFER (%d)\n", len, MAX_BUFFER);
                 exit(1);
@@ -323,6 +324,13 @@ extern "C" {
             for (int i = 0; i < len; ++i) {
                 ins[i] = insert(data[i], v[i]);
             }
+            // === [新增] 实验埋点 ===
+            if (batch_num % 500 == 0) {
+                printf("[DEBUG-REPRO]    Batch: %d, Real_N: %d, Hot_Num: %d, Threshold: %.4f, Decay: %.6f\n", 
+                    batch_num, real_n, num, Threshold, decay_importance);
+                fflush(stdout);
+            }
+            // =====================*/
             return ins;
         }
     }*ss;

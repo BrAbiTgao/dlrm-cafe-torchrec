@@ -83,15 +83,14 @@ import sklearn.metrics
 import torch
 import torch.nn as nn
 
-# pytorch
-import torch
-import torch.nn as nn
+from torchrec.modules.embedding_configs import EmbeddingBagConfig
 
 # === CAFE 模块导入 (新增) ===
 import os
 try:
     from cafe_torchrec.hotsketch_manager import HotSketchManager
-    from cafe_torchrec.embedding import CafeEmbeddingBagCollection
+    #from cafe_torchrec.embedding import CafeEmbeddingBagCollection
+    from cafe_torchrec.embedding_verify import CafeEmbeddingBagCollection
 except ImportError:
     print("Warning: cafe_torchrec modules not found. CAFE flag will not work.")
     HotSketchManager = None
@@ -271,78 +270,105 @@ class DLRM_Net(nn.Module):
     def create_emb(self, m, ln, weighted_pooling=None):
         emb_l = nn.ModuleList()
         v_W_l = []
-        # ln.size represents number of embedding tables, i.e. number of features
-        for i in range(0, ln.size):
-            if ext_dist.my_size > 1:
-                if i not in self.local_emb_indices:
-                    continue
-            n = ln[i]
 
-            # === CAFE 模块创建 (修改) ===
-            # 检查 self.cafe_manager (在 __init__ 中设置)
-            if self.cafe_manager is not None:
-                if weighted_pooling is not None:
-                     # 我们的 CafeEmbeddingBagCollection 不支持 per_sample_weights
-                     sys.exit("ERROR: CAFE-TorchRec (cafe_torchrec_embedding.py) does not support weighted_pooling.")
-                
-                # 'm' (m_spa) 是 DLRM 的全局嵌入维度
-                EE = CafeEmbeddingBagCollection(
-                    embedding_dim=m, 
-                    hot_feature_count=self.cafe_args.cafe_global_hot_feature_count,
-                    hash_table_size=self.cafe_args.cafe_per_table_hash_table_size,
-                    hotsketch_manager=self.cafe_manager, # 传入全局 manager
-                    device=self.cafe_device, # 传入在 run() 中确定的 device
-                    hot_table_name=f"cafe_hot_{i}", # EBC 内部的唯一表名
-                    hash_table_name=f"cafe_hash_{i}" # EBC 内部的唯一表名
-                )
-                
-                # CAFE 模块不使用 v_W_l 
-                v_W_l.append(None)
+        # === 分支 A: 启用 CAFE 模式 ===
+        if self.cafe_manager is not None:
+            if weighted_pooling is not None:
+                 sys.exit("ERROR: CAFE-TorchRec does not support weighted_pooling.")
             
-            # === 原始模块创建 (修改为 else) ===
-            else:
-                # construct embedding operator
+            # 打印日志确认配置
+            print(f"Creating CAFE Embedding:")
+            print(f"  - Global Hot Table Size: {self.cafe_args.cafe_global_hot_feature_count}")
+            print(f"  - Hash Rate: {self.cafe_args.cafe_hash_rate}")
+
+            # 1. 准备配置列表
+            embedding_configs = []
+            
+            # 2. 定义【全局共享热表】配置
+            # 关键：将所有特征的热键 (cafe_hot_0, cafe_hot_1...) 都指向这张表
+            all_hot_feature_names = [f"cafe_hot_{i}" for i in range(ln.size)]
+            
+            shared_hot_config = EmbeddingBagConfig(
+                name="global_hot_table",  # 唯一的共享表名
+                embedding_dim=m,
+                num_embeddings=self.cafe_args.cafe_global_hot_feature_count,
+                feature_names=all_hot_feature_names, 
+            )
+            embedding_configs.append(shared_hot_config)
+
+            # 3. 定义【独立动态哈希表】配置
+            global_offsets = []
+            hash_sizes = []
+            tot_nums = 0
+            
+            for i in range(ln.size):
+                n = int(ln[i])
+                
+                # 记录全局 Offset (用于 Sketch 逻辑)
+                global_offsets.append(tot_nums)
+                tot_nums += n
+                
+                # 动态计算哈希表大小 (例如 n=100w, rate=0.5 -> size=50w)
+                # 确保最小为 1
+                dynamic_hash_size = max(1, int(round(n * self.cafe_args.cafe_hash_rate)))
+                hash_sizes.append(dynamic_hash_size)
+                
+                # 创建独立的哈希表配置
+                hash_config = EmbeddingBagConfig(
+                    name=f"cafe_hash_table_{i}",  # 独立的表名
+                    embedding_dim=m,
+                    num_embeddings=dynamic_hash_size,
+                    feature_names=[f"cafe_hash_{i}"], # 该表只服务于第 i 个特征的冷数据
+                )
+                embedding_configs.append(hash_config)
+                
+                # DLRM 要求的辅助列表，CAFE 模式下填 None
+                v_W_l.append(None)
+
+            # 4. 创建唯一的 CafeEmbeddingBagCollection 模块
+            cafe_ebc = CafeEmbeddingBagCollection(
+                embedding_configs=embedding_configs,
+                hotsketch_manager=self.cafe_manager,
+                device=self.cafe_device,
+                global_offsets=global_offsets, # 列表
+                hash_sizes=hash_sizes          # 列表
+            )
+            
+            # 将超级模块加入 ModuleList
+            emb_l.append(cafe_ebc)
+
+        # === 分支 B: 普通 Embedding 模式 (保持原样) ===
+        else:
+            for i in range(0, ln.size):
+                n = int(ln[i])
+                # 根据不同标志选择 Embedding 类型 (QR, Pr, 或普通)
                 if self.qr_flag and n > self.qr_threshold:
                     EE = QREmbeddingBag(
-                        n,
-                        m,
-                        self.qr_collisions,
-                        operation=self.qr_operation,
-                        mode="sum",
-                        sparse=True,
+                        n, m, self.qr_collisions,
+                        operation=self.qr_operation, mode="sum", sparse=True,
                     )
                 elif self.md_flag and n > self.md_threshold:
                     base = max(m)
                     _m = m[i] if n > self.md_threshold else base
                     EE = PrEmbeddingBag(n, _m, base)
-                    # use np initialization as below for consistency...
                     W = np.random.uniform(
                         low=-np.sqrt(1 / n), high=np.sqrt(1 / n), size=(n, _m)
                     ).astype(np.float32)
                     EE.embs.weight.data = torch.tensor(W, requires_grad=True)
                 else:
                     EE = nn.EmbeddingBag(n, m, mode="sum", sparse=True)
-                    # initialize embeddings
-                    # nn.init.uniform_(EE.weight, a=-np.sqrt(1 / n), b=np.sqrt(1 / n))
                     W = np.random.uniform(
                         low=-np.sqrt(1 / n), high=np.sqrt(1 / n), size=(n, m)
                     ).astype(np.float32)
-                    # approach 1
                     EE.weight.data = torch.tensor(W, requires_grad=True)
-                    # approach 2
-                    # EE.weight.data.copy_(torch.tensor(W))
-                    # approach 3
-                    # EE.weight = Parameter(torch.tensor(W),requires_grad=True)
                 
-                # v_W_l 逻辑现在在 else 块内部
                 if weighted_pooling is None:
                     v_W_l.append(None)
                 else:
                     v_W_l.append(torch.ones(n, dtype=torch.float32))
+                
+                emb_l.append(EE)
 
-            # === (公共逻辑) ===
-            emb_l.append(EE)
-            
         return emb_l, v_W_l
 
     def __init__(
@@ -469,61 +495,53 @@ class DLRM_Net(nn.Module):
         return layers(x)
 
     def apply_emb(self, lS_o, lS_i, emb_l, v_W_l):
-        # WARNING: notice that we are processing the batch at once. We implicitly
-        # assume that the data is laid out such that:
-        # 1. each embedding is indexed with a group of sparse indices,
-        #   corresponding to a single lookup
-        # 2. for each embedding the lookups are further organized into a batch
-        # 3. for a list of embedding tables there is a list of batched lookups
+        # === 分支 A: CAFE 模式 (只有一个超级模块) ===
+        if self.cafe_manager is not None:
+            # 取出唯一的 CAFE 模块
+            cafe_ebc = emb_l[0]
+            
+            # 调用 forward，传入完整的 lS_o 和 lS_i 列表
+            # dense_x 传入 None 即可，只要 forward 签名匹配
+            # 返回值 result_list 是 List[Tensor]
+            ly = cafe_ebc(None, lS_o, lS_i)
+            
+            # DLRM 期望将所有特征的 embedding 拼接起来
+            # ly 的形状通常是 [Tensor(B, D), Tensor(B, D), ...]
+            # 我们需要将其转换为 Tensor(B, Total_Features, D) 或者 concat
+            # 原版 DLRM apply_emb 返回的是 list of tensors，所以直接返回 ly 即可
+            return ly
 
-        ly = []
-        for k, sparse_index_group_batch in enumerate(lS_i):
-            sparse_offset_group_batch = lS_o[k]
-
-            # embedding lookup
-            # We are using EmbeddingBag, which implicitly uses sum operator.
-            # The embeddings are represented as tall matrices, with sum
-            # happening vertically across 0 axis, resulting in a row vector
-            # E = emb_l[k]
-
-            if v_W_l[k] is not None:
-                per_sample_weights = v_W_l[k].gather(0, sparse_index_group_batch)
-            else:
-                per_sample_weights = None
-
-            if self.quantize_emb:
-                s1 = self.emb_l_q[k].element_size() * self.emb_l_q[k].nelement()
-                s2 = self.emb_l_q[k].element_size() * self.emb_l_q[k].nelement()
-                print("quantized emb sizes:", s1, s2)
-
-                if self.quantize_bits == 4:
-                    QV = ops.quantized.embedding_bag_4bit_rowwise_offsets(
-                        self.emb_l_q[k],
-                        sparse_index_group_batch,
-                        sparse_offset_group_batch,
-                        per_sample_weights=per_sample_weights,
-                    )
-                elif self.quantize_bits == 8:
-                    QV = ops.quantized.embedding_bag_byte_rowwise_offsets(
-                        self.emb_l_q[k],
-                        sparse_index_group_batch,
-                        sparse_offset_group_batch,
-                        per_sample_weights=per_sample_weights,
-                    )
-
-                ly.append(QV)
-            else:
+        # === 分支 B: 普通模式 (循环调用) ===
+        else:
+            ly = []
+            for k, sparse_index_group_batch in enumerate(lS_i):
+                sparse_offset_group_batch = lS_o[k]
+    
+                # embedding lookup
+                # We are using EmbeddingBag, which implicitly uses sum operator.
+                # The offsets are used to compute the length of each bag.
                 E = emb_l[k]
-                V = E(
-                    sparse_index_group_batch,
-                    sparse_offset_group_batch,
-                    per_sample_weights=per_sample_weights,
-                )
-
+                V = v_W_l[k]
+    
+                # (Standard DLRM logic...)
+                if V is not None:
+                    per_sample_weights = V(sparse_index_group_batch, sparse_offset_group_batch)
+                else:
+                    per_sample_weights = None
+    
+                if isinstance(E, (nn.EmbeddingBag, QREmbeddingBag, PrEmbeddingBag)):
+                    V = E(
+                        sparse_index_group_batch,
+                        sparse_offset_group_batch,
+                        per_sample_weights=per_sample_weights,
+                    )
+                else:
+                    # Fallback
+                    V = E(sparse_index_group_batch, sparse_offset_group_batch)
+    
                 ly.append(V)
-
-        # print(ly)
-        return ly
+            
+            return ly
 
     #  using quantizing functions from caffe2/aten/src/ATen/native/quantized/cpu
     def quantize_embedding(self, bits):
@@ -1098,10 +1116,8 @@ def run():
                         help="编译好的 C++ HotSketch 库 (.so) 的路径")
     parser.add_argument("--cafe-global-hot-feature-count", type=int, default=100000,
                         help="HotSketch 管理器跟踪的全局热特征总数 (n)")
-    parser.add_argument("--cafe-per-table-hot-feature-count", type=int, default=10000,
-                        help="每个 CAFE 模块内部 EBC 热表的大小")
-    parser.add_argument("--cafe-per-table-hash-table-size", type=int, default=100000,
-                        help="每个 CAFE 模块内部 EBC 哈希表的大小")
+    parser.add_argument("--cafe-hash-rate", type=float, default=0.5,
+                        help="哈希表大小相对于原始特征数的比例 (Hash Table Size = n * rate)")
     parser.add_argument("--cafe-sketch-threshold", type=float, default=500.0,
                         help="HotSketch 区分冷热特征的初始分数阈值")
     parser.add_argument("--cafe-sketch-adjust", type=int, default=1,
@@ -1567,7 +1583,8 @@ def run():
         ld_train_loss = ld_model["train_loss"]
         ld_total_loss = ld_model["total_loss"]
         if args.mlperf_logging:
-            ld_gAUC_test = ld_model["test_auc"]
+            #ld_gAUC_test = ld_model["test_auc"]
+            ld_gAUC_test = ld_model.get("test_auc", 0.0)
         ld_acc_test = ld_model["test_acc"]
         if not args.inference_only:
             optimizer.load_state_dict(ld_model["opt_state_dict"])
@@ -1756,18 +1773,8 @@ def run():
                         # backward pass
                         E.backward()
                         
-                        # === CAFE: Update HotSketch and Migrate (新增) ===
-                        if args.cafe_torchrec_flag:
-                            # 此调用必须在 E.backward() 之后 (以读取 .grad)
-                            # 且在 optimizer.step() 之前 (以便迁移的权重能被优化器更新)
-                            with record_function("CAFE update and migrate"):
-                                # dlrm.emb_l 现在包含 CafeEmbeddingBagCollection 实例
-                                for emb_module in dlrm.emb_l:
-                                    # 检查模块是否是我们的 CAFE 模块 (以防万一)
-                                    if hasattr(emb_module, 'update_and_migrate'):
-                                        emb_module.update_and_migrate()
-                        # === CAFE 更新结束 ===
                         
+                        # optimizer
                         # optimizer
                         if (
                             args.mlperf_logging
@@ -1775,6 +1782,17 @@ def run():
                         ) or not args.mlperf_logging:
                             optimizer.step()
                             lr_scheduler.step()
+
+                            # === ✅ [正确位置] 必须包含在这个 if 块内部 ===
+                            if args.cafe_torchrec_flag:
+                                with record_function("CAFE update and migrate"):
+                                    # 检查是否有模块需要更新
+                                    if len(dlrm.emb_l) > 0:
+                                        # 在新架构下，emb_l[0] 就是那个超级模块
+                                        emb_module = dlrm.emb_l[0]
+                                        if hasattr(emb_module, 'update_and_migrate'):
+                                            emb_module.update_and_migrate()
+                            # ============================================
 
                     if args.mlperf_logging:
                         total_time += iteration_time

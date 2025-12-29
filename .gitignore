@@ -162,3 +162,26 @@ run_kaggle_pt/
 # 忽略临时测试文件 (根据您的 output 判断)
 ccc*
 ppp*
+# =========================
+# 修正与补充 (Fixes)
+# =========================
+
+# 1. 挽救被 *.txt 误杀的重要文件
+!requirements.txt
+!**/requirements.txt
+!LICENSE
+!README.md
+!CONTRIBUTING.md
+!CODE_OF_CONDUCT.md
+
+# 2. 补充忽略 nohup
+nohup.out
+
+# 3. (可选) 如果你的 *.json 规则太强，可能会忽略 .vscode 的配置
+# 如果你需要上传 vscode 配置，请取消下面这行的注释
+# !.vscode/settings.json
+
+*.pt
+*.pt.final
+models/*.pt
+models/*.pt.final
